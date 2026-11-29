@@ -60,8 +60,14 @@ async function main() {
   }
   const resolvedSession = detectCallerSession({ session: requestedSession });
 
+  // Watch mode only if Operator explicitly asked (never default).
+  const watchMode = args.includes('--start-visible')
+    || args.includes('--show')
+    || args.includes('--visible')
+    || process.env.AIM_BROWSER_START_MINIMIZED === '0';
+
   const browser = new AimBrowser({
-    stealFocus: !requestedLease,
+    stealFocus: Boolean(watchMode),
     lease: requestedLease,
     actor: requestedActor || resolvedSession || requestedLease || 'operator-cli',
     session: resolvedSession,
@@ -72,12 +78,6 @@ async function main() {
   let state = await readState();
   let connected = false;
   let activeLeaseTargetId = null;
-
-  // Watch mode only if Operator explicitly asked (never default).
-  const watchMode = args.includes('--start-visible')
-    || args.includes('--show')
-    || args.includes('--visible')
-    || process.env.AIM_BROWSER_START_MINIMIZED === '0';
 
   const ensureConnection = async (initialUrl = 'about:blank') => {
     if (connected) return;
@@ -274,7 +274,7 @@ async function main() {
           console.log(`[Success] Opened (${browser.options.lease}) ${url}`);
         } else {
           if (connected) { await browser.close(); connected = false; }
-          const created = await browser.openTab(url);
+          const created = await browser.openTab(url, { background: !watchMode });
           const tabs = await browser.getTargets();
           state.currentTab = tabs.findIndex(t => t.id === created.id);
           if (state.currentTab === -1) state.currentTab = 0;

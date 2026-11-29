@@ -9,11 +9,13 @@ const CDP_ADDR = process.env.CDP_ADDR || '127.0.0.1';
 const CDP_PROFILE_DIR = process.env.CDP_PROFILE_DIR || path.join(os.homedir(), '.cache', 'aim-browser-profile');
 const PID_FILE = path.join(CDP_PROFILE_DIR, '.aim-browser-cdp.pid');
 
-export function getBrowserBin() {
-  if (process.env.BROWSER_BIN) return process.env.BROWSER_BIN;
-  
+export function getBrowserBin(opts = {}) {
+  const env = opts.env || process.env;
+  const platform = opts.platform || process.platform;
+  if (env.BROWSER_BIN) return env.BROWSER_BIN;
+
   let candidates = [];
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     candidates = [
       'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
       'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
@@ -21,21 +23,44 @@ export function getBrowserBin() {
     ];
   } else {
     candidates = [
-      'chromium-browser', 'chromium', 'google-chrome', 'google-chrome-stable', 'chrome'
+      'google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser', 'chrome'
     ];
   }
-  
-  for (const c of candidates) {
-    if (process.platform === 'win32') {
-      if (fs.existsSync(c)) return c;
-    } else {
+
+  const hasCommand =
+    opts.hasCommand ||
+    ((cmd) => {
+      if (platform === 'win32') return fs.existsSync(cmd);
       try {
-        execSync(`command -v ${c}`, { stdio: 'ignore' });
-        return c;
-      } catch (e) {}
-    }
+        execSync(`command -v ${cmd}`, { stdio: 'ignore' });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+
+  for (const c of candidates) {
+    if (hasCommand(c)) return c;
   }
   throw new Error("[aim-browser] No Chromium/Chrome binary found. Install one or set BROWSER_BIN.");
+}
+
+export function resolveGuiSpawnEnv(opts = {}) {
+  const platform = opts.platform || process.platform;
+  const baseEnv = { ...(opts.env || process.env) };
+  if (platform !== 'linux') return baseEnv;
+
+  const x11Dir = opts.x11Dir || '/tmp/.X11-unix';
+  if (!baseEnv.DISPLAY && fs.existsSync(path.join(x11Dir, 'X0'))) {
+    baseEnv.DISPLAY = ':0';
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+  const runtimeDir = baseEnv.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+  if (!baseEnv.WAYLAND_DISPLAY && fs.existsSync(path.join(runtimeDir, 'wayland-0'))) {
+    baseEnv.WAYLAND_DISPLAY = 'wayland-0';
+    if (!baseEnv.XDG_RUNTIME_DIR) baseEnv.XDG_RUNTIME_DIR = runtimeDir;
+  }
+  return baseEnv;
 }
 
 export async function checkDaemonAsync() {
@@ -90,6 +115,11 @@ export function buildDaemonLaunchArgs(opts = {}) {
 
   const args = [
     '--disable-dev-shm-usage',
+    '--password-store=basic',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling',
     `--remote-debugging-address=${addr}`,
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profileDir}`,
@@ -130,7 +160,8 @@ export async function startDaemonAsync(opts = {}) {
 
   const child = spawn(bin, args, {
     detached: true,
-    stdio: 'ignore'
+    stdio: 'ignore',
+    env: resolveGuiSpawnEnv(),
   });
   
   child.unref(); 

@@ -112,7 +112,10 @@ export function parseSkillArgs(argv, defaults = {}) {
     if (a === '-h' || a === '--help') opts.help = true;
     else if (a === '--visible' || a === '--start-visible') opts.visible = true;
     else if (a === '--no-start') opts.noStart = true;
-    else if (a === '--stop-after') opts.stopAfter = true;
+    else if (a === '--stop-after') {
+      opts.stopAfter = true;
+      opts.explicitStopAfter = true;
+    }
     else if (a === '--keep-open' || a === '--no-stop') opts.stopAfter = false;
     else if (a === '--no-cache' || a === '--refresh') opts.noCache = true;
     else if (a === '--timeout-ms') opts.timeoutMs = parseInt(argv[++i], 10) || opts.timeoutMs;
@@ -191,8 +194,20 @@ export async function dismissConsent(browser) {
  */
 export async function openSession(opts, url, label = 'skill') {
   applyCdpEnv(opts);
+  let daemonWasRunning = false;
+  try {
+    await checkDaemon();
+    daemonWasRunning = true;
+  } catch {
+    daemonWasRunning = false;
+  }
   await ensureDaemon(opts, label);
-  const browser = new AimBrowser({ port: opts.port, host: opts.host });
+  const browser = new AimBrowser({
+    port: opts.port,
+    host: opts.host,
+    stealFocus: Boolean(opts.visible),
+  });
+  browser._daemonWasRunning = daemonWasRunning;
   const keepOffDesk = async () => {
     if (opts.visible) return;
     await browser.minimizeWindow().catch(() => {});
@@ -201,7 +216,8 @@ export async function openSession(opts, url, label = 'skill') {
   await browser.connect();
   await keepOffDesk();
   console.error(`[${label}] Opening: ${url}`);
-  const tab = await browser.openTab(url);
+  const tab = await browser.openTab(url, { background: !opts.visible });
+  browser._openedSkillTabId = tab?.id || '';
   await browser.connect(tab.id);
   await keepOffDesk();
   await browser.waitReady(Math.min(opts.timeoutMs, 45000)).catch(() => {});
@@ -223,13 +239,17 @@ export async function saveScreenshot(browser, screenshotPath, keepOffDesk) {
 }
 
 export async function endSession(browser, keepOffDesk, opts, label = 'skill') {
+  const reuseSharedDaemon = Boolean(browser?._daemonWasRunning && !opts?.explicitStopAfter);
   try {
     if (keepOffDesk) await keepOffDesk();
+    if (reuseSharedDaemon && browser?._openedSkillTabId) {
+      await browser.closeTab(browser._openedSkillTabId).catch(() => {});
+    }
     if (browser) await browser.close();
   } catch {
     /* */
   }
-  if (opts.stopAfter) {
+  if (opts.stopAfter && !reuseSharedDaemon) {
     console.error(`[${label}] Stopping daemon (close after session)…`);
     try {
       await stopDaemon();
@@ -237,7 +257,7 @@ export async function endSession(browser, keepOffDesk, opts, label = 'skill') {
       /* */
     }
   } else {
-    console.error(`[${label}] Leaving daemon running (--keep-open)`);
+    console.error(`[${label}] Leaving shared daemon running`);
   }
 }
 

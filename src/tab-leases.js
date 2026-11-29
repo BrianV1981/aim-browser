@@ -385,7 +385,7 @@ export async function acquireTabLease(browser, leaseName, opts = {}) {
     const createdTab =
       useEphemeral && typeof browser.openEphemeralTab === 'function'
         ? await browser.openEphemeralTab(url)
-        : await browser.openTab(url);
+        : await browser.openTab(url, { background: true });
     if (!createdTab?.id) {
       throw new Error(`Failed to open new CDP tab for lease "${effectiveLease}"`);
     }

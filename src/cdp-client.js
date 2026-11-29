@@ -42,6 +42,20 @@ export class AimBrowser {
     this._activeContextId = null;
     this._networkRequests = new Map();
     this._telemetryListenersInstalled = false;
+    this._isHeadlessDaemon = null;
+  }
+
+  async isHeadlessDaemon() {
+    if (this.options.headless === true) return true;
+    if (typeof this._isHeadlessDaemon === 'boolean') return this._isHeadlessDaemon;
+    try {
+      const ver = await this._httpJson('/json/version');
+      const sig = `${ver?.['User-Agent'] || ''} ${ver?.Browser || ''}`;
+      this._isHeadlessDaemon = /headlesschrome/i.test(sig);
+      return this._isHeadlessDaemon;
+    } catch {
+      return false;
+    }
   }
 
   async _httpJson(path, init) {
@@ -56,7 +70,23 @@ export class AimBrowser {
     return list.filter(t => t.type === 'page');
   }
 
-  async openTab(url) {
+  async openTab(url, opts = {}) {
+    if (opts?.background) {
+      try {
+        return await this._withBrowserSession(async (bSession) => {
+          const targetRes = await bSession.send(
+            'Target.createTarget',
+            { url, background: true },
+            8000
+          );
+          const targetId = targetRes?.targetId;
+          if (!targetId) throw new Error('Target.createTarget returned no targetId');
+          return { id: targetId, url, title: '', type: 'page' };
+        });
+      } catch {
+        /* Fall back to /json/new when browser-level WebSocket is unavailable in mocks */
+      }
+    }
     try {
       return await this._httpJson(`/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });
     } catch (e) {
@@ -101,7 +131,7 @@ export class AimBrowser {
       const ctxRes = await bSession.send('Target.createBrowserContext', { disposeOnDetach: false }, 10000);
       const browserContextId = ctxRes?.browserContextId;
       if (!browserContextId) throw new Error('Failed to create ephemeral browserContextId');
-      const targetRes = await bSession.send('Target.createTarget', { url, browserContextId }, 10000);
+      const targetRes = await bSession.send('Target.createTarget', { url, browserContextId, background: true }, 10000);
       const targetId = targetRes?.targetId;
       if (!targetId) throw new Error('Failed to create target in ephemeral browserContext');
       return { id: targetId, url, title: '', browserContextId, ephemeral: true };
@@ -765,7 +795,10 @@ export class AimBrowser {
    * opens via Target.createTarget /json/new — call this again after navigation.
    * Does not bring the window to front first.
    */
-  async minimizeWindow() {
+  async minimizeWindow(opts = {}) {
+    if (!opts?.force && (await this.isHeadlessDaemon())) {
+      return false;
+    }
     const win = await this.send('Browser.getWindowForTarget').catch(() => null);
     const windowId = win?.windowId;
     if (windowId === undefined) return false;
