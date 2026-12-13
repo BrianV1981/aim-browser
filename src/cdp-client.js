@@ -71,12 +71,16 @@ export class AimBrowser {
   }
 
   async openTab(url, opts = {}) {
-    if (opts?.background) {
+    const isHeadless = await this.isHeadlessDaemon().catch(() => false);
+    const background = Boolean(opts?.background);
+    if (isHeadless || background) {
       try {
         return await this._withBrowserSession(async (bSession) => {
+          const createParams = { url, background };
+          if (isHeadless) createParams.newWindow = true;
           const targetRes = await bSession.send(
             'Target.createTarget',
-            { url, background: true },
+            createParams,
             8000
           );
           const targetId = targetRes?.targetId;
