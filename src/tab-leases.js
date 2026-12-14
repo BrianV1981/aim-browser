@@ -2,6 +2,103 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { stopDaemonAsync } from './daemon.js';
+
+export const OPERATOR_BLANK_TAB_GRACE_MS = 120000;
+
+const BLANK_PLACEHOLDER_URLS = new Set([
+  '',
+  'about:blank',
+  'chrome://newtab',
+  'chrome://newtab/',
+  'chrome://new-tab-page',
+  'chrome://new-tab-page/',
+  'edge://newtab',
+  'edge://newtab/',
+]);
+
+/**
+ * Return true when a tab URL is an empty or startup placeholder (`about:blank`, `chrome://newtab/`).
+ * @param {string | undefined | null} rawUrl
+ * @returns {boolean}
+ */
+export function isBlankPlaceholderUrl(rawUrl) {
+  const norm = String(rawUrl ?? '').trim().toLowerCase();
+  return BLANK_PLACEHOLDER_URLS.has(norm);
+}
+
+/**
+ * Read timestamp (`ms`) of the most recent Operator tab creation in `aim-connect`.
+ * @param {string} [stateDir]
+ * @returns {number}
+ */
+export function readOperatorActivityTs(stateDir) {
+  const file = path.join(resolveStateDir(stateDir), 'operator_activity.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const ts = Number(parsed?.operatorActiveAt || 0);
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Record Operator tab activity timestamp (`ms`) so freshly opened `+ TAB` blank tabs are protected.
+ * @param {string} [stateDir]
+ * @param {number} [tsMs]
+ */
+export function recordOperatorActivityTs(stateDir, tsMs = Date.now()) {
+  const file = path.join(resolveStateDir(stateDir), 'operator_activity.json');
+  writeJsonAtomic(file, { operatorActiveAt: Number(tsMs) || Date.now() });
+}
+
+/**
+ * Determine whether the shared `:9222` browser daemon is completely idle after a lease release
+ * (`0` active leases, `0` non-blank Operator page targets, and outside the Operator `+ TAB` grace window).
+ * @param {{
+ *   targets?: Array<{id?: string, type?: string, url?: string}>,
+ *   leases?: Record<string, { targetId?: string }>,
+ *   closedTargetId?: string,
+ *   operatorActiveAt?: number,
+ *   nowMs?: number,
+ *   operatorGraceMs?: number,
+ * }} [params]
+ * @returns {boolean}
+ */
+export function shouldAutoStopIdleBrowser(params = {}) {
+  const {
+    targets = [],
+    leases = {},
+    closedTargetId = '',
+    operatorActiveAt = 0,
+    nowMs = Date.now(),
+    operatorGraceMs = OPERATOR_BLANK_TAB_GRACE_MS,
+  } = params;
+
+  const activeLeaseCount = Object.values(leases || {}).filter(
+    (entry) => entry && entry.targetId && entry.targetId !== closedTargetId
+  ).length;
+  if (activeLeaseCount > 0) return false;
+
+  const remainingPages = (Array.isArray(targets) ? targets : []).filter(
+    (t) => t && (!t.type || t.type === 'page') && t.id !== closedTargetId
+  );
+
+  if (remainingPages.some((t) => !isBlankPlaceholderUrl(t.url))) {
+    return false;
+  }
+
+  if (
+    remainingPages.length > 0 &&
+    operatorActiveAt > 0 &&
+    nowMs - operatorActiveAt < operatorGraceMs
+  ) {
+    return false;
+  }
+
+  return true;
+}
 
 /**
  * Auto-detect the calling agent's owning tmux session or repository name so
@@ -382,12 +479,31 @@ export async function acquireTabLease(browser, leaseName, opts = {}) {
     }
 
     const useEphemeral = opts.ephemeral === true;
+    const hadZeroLeases = Object.keys(leases).length === 0;
+    const loneStartupBlank =
+      !useEphemeral &&
+      hadZeroLeases &&
+      liveTargets.length === 1 &&
+      (!liveTargets[0].type || liveTargets[0].type === 'page') &&
+      isBlankPlaceholderUrl(liveTargets[0].url) &&
+      Date.now() - readOperatorActivityTs(stateDir) >= OPERATOR_BLANK_TAB_GRACE_MS
+        ? liveTargets[0]
+        : null;
+
     const createdTab =
       useEphemeral && typeof browser.openEphemeralTab === 'function'
         ? await browser.openEphemeralTab(url)
         : await browser.openTab(url, { background: true });
     if (!createdTab?.id) {
       throw new Error(`Failed to open new CDP tab for lease "${effectiveLease}"`);
+    }
+    if (
+      loneStartupBlank &&
+      loneStartupBlank.id &&
+      loneStartupBlank.id !== createdTab.id &&
+      typeof browser.closeTab === 'function'
+    ) {
+      await browser.closeTab(loneStartupBlank.id).catch(() => {});
     }
     const freshLeases = readLeases(stateDir);
     freshLeases[effectiveLease] = {
@@ -484,38 +600,82 @@ export function clearHumanHandoff(leaseName, opts = {}) {
 }
 
 /**
- * Release a named tab lease and optionally close its underlying CDP tab (or dispose its ephemeral context).
+ * Release a named tab lease, optionally close its underlying CDP tab (or dispose its ephemeral context),
+ * and optionally shut down `:9222` automatically when zero active leases or non-blank Operator tabs remain (#18).
  * @param {import('./cdp-client.js').AimBrowser} browser
  * @param {string} leaseName
- * @param {{ closeTab?: boolean, stateDir?: string }} [opts]
+ * @param {{
+ *   closeTab?: boolean,
+ *   autoStopIfIdle?: boolean,
+ *   stopDaemonFn?: () => Promise<void>,
+ *   operatorGraceMs?: number,
+ *   stateDir?: string,
+ * }} [opts]
  */
 export async function releaseTabLease(browser, leaseName, opts = {}) {
   const stateDir = resolveStateDir(opts.stateDir);
   return await withLeasesLock(stateDir, async () => {
     const leases = readLeases(stateDir);
     const entry = leases[leaseName];
-    if (!entry) return { released: false, closed: false };
-
+    let released = false;
     let closed = false;
-    if (opts.closeTab && browser) {
-      if (entry.browserContextId && typeof browser.disposeEphemeralContext === 'function') {
-        const disposed = await browser.disposeEphemeralContext(entry.browserContextId).catch(() => false);
-        if (!disposed && entry.targetId) {
+    let daemonStopped = false;
+
+    if (entry) {
+      released = true;
+      if (opts.closeTab && browser) {
+        if (entry.browserContextId && typeof browser.disposeEphemeralContext === 'function') {
+          const disposed = await browser.disposeEphemeralContext(entry.browserContextId).catch(() => false);
+          if (!disposed && entry.targetId) {
+            await browser.closeTab(entry.targetId).catch(() => {});
+          }
+          closed = true;
+        } else if (entry.targetId) {
           await browser.closeTab(entry.targetId).catch(() => {});
+          closed = true;
         }
-        closed = true;
-      } else if (entry.targetId) {
-        await browser.closeTab(entry.targetId).catch(() => {});
-        closed = true;
+      }
+      if (entry.targetId) {
+        clearTabTelemetry(entry.targetId, stateDir);
+      }
+      const latest = readLeases(stateDir);
+      delete latest[leaseName];
+      writeLeases(latest, stateDir);
+    }
+
+    if (opts.autoStopIfIdle && browser && typeof browser.getTargets === 'function') {
+      const closedTid = entry?.targetId || '';
+      const liveTargets = await browser.getTargets().catch(() => null);
+      if (Array.isArray(liveTargets)) {
+        const remainingTargets = liveTargets.filter((t) => t && t.id !== closedTid);
+        const syncedLeases = _syncLeasesWithTargetsUnlocked(remainingTargets, stateDir);
+        const operatorActiveAt = readOperatorActivityTs(stateDir);
+        if (
+          shouldAutoStopIdleBrowser({
+            targets: remainingTargets,
+            leases: syncedLeases,
+            closedTargetId: closedTid,
+            operatorActiveAt,
+            operatorGraceMs: opts.operatorGraceMs ?? OPERATOR_BLANK_TAB_GRACE_MS,
+          })
+        ) {
+          const stopFn = opts.stopDaemonFn || stopDaemonAsync;
+          await stopFn().catch(() => {});
+          daemonStopped = true;
+          try {
+            fs.unlinkSync(path.join(stateDir, 'hud.json'));
+          } catch {}
+        }
       }
     }
-    if (entry.targetId) {
-      clearTabTelemetry(entry.targetId, stateDir);
-    }
-    const latest = readLeases(stateDir);
-    delete latest[leaseName];
-    writeLeases(latest, stateDir);
-    return { released: true, closed, targetId: entry.targetId, browserContextId: entry.browserContextId || '' };
+
+    return {
+      released,
+      closed,
+      daemonStopped,
+      targetId: entry?.targetId || '',
+      browserContextId: entry?.browserContextId || '',
+    };
   });
 }
 

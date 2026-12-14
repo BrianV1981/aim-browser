@@ -186,8 +186,17 @@ async function main() {
       }
       else if (arg === '--release-tab') {
         const leaseToRelease = args[++i];
-        const res = await releaseTabLease(browser, leaseToRelease, { closeTab: true });
-        console.log(`[Success] Released lease "${leaseToRelease}" (closed=${res.closed}).`);
+        const keepAlive = args.includes('--keep-alive');
+        const res = await releaseTabLease(browser, leaseToRelease, {
+          closeTab: true,
+          autoStopIfIdle: !keepAlive,
+        });
+        console.log(
+          `[Success] Released lease "${leaseToRelease}" (closed=${res.closed}, daemonStopped=${Boolean(res.daemonStopped)}).`
+        );
+      }
+      else if (arg === '--keep-alive') {
+        /* modifier consumed by --release-tab */
       }
       else if (arg === '--start' || arg === '--start-minimized' || arg === '--start-visible') {
         const visible = arg === '--start-visible';

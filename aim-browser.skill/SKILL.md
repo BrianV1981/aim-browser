@@ -17,14 +17,16 @@ Cross-platform Node.js Chromium CDP engine (`127.0.0.1:9222`) shared directly wi
 
 ---
 
-## 1. The 3 Mandatory Co-Pilot Rules
+## 1. The 4 Mandatory Co-Pilot & RAM Hygiene Rules
 
-1. **Always Isolate Your Tab (`--tab <lease>`):**
-   Pass `--tab <subagent-or-task-name>` (for example `--tab market-brief` or `--tab subagent-1`). Leased tabs run with `stealFocus: false` so parallel subagents **never** hijack the Operator's active tab or stomp each other, while emitting live cursor HUD events for your tab chip.
-2. **Never `--stop` a Shared Session:**
-   `--start` is idempotent. When your subagent finishes a temporary tab, clean up ONLY your tab via `--release-tab <lease>` — **never** run `--stop` unless the Operator explicitly asks to shut down the entire browser daemon.
-3. **Human-in-the-Loop Login / 2FA Handoff (`--request-human` & `🎮 Control ON`):**
-   Never bypass or solve CAPTCHAs/2FA yourself. Run `--tab <lease> --request-human "2FA required on portal"` to flag your leased tab in `leases.json` (triggering `aim-connect`'s `✋ Waiting` alert & takeover banner), let the Operator complete sign-in via **`🎮 Control ON`** or **`🔑 Type / 2FA`**, and clear with `--clear-human` once you resume on the authenticated cookie session. Use `--ephemeral` with `--tab <lease>` when scraping untrusted external URLs so subagents run in a zero-cookie sandbox without touching the Operator's authenticated profile.
+1. **One Canonical Lease Per Agent (`--tab <agent-id>`):**
+   Reuse a single deterministic lease matching your agent/session ID (for example `--tab baseball-mmo` or `--tab aim-connect`) across turns. Leased tabs run with `stealFocus: false` so agents **never** hijack the Operator's active tab or stomp each other. Open multiple leases (`--tab subagent-1`, `--tab subagent-2`) **only** when running concurrent parallel subagents, and release every subagent lease as soon as the parallel batch completes.
+2. **Mandatory Teardown When Done (`--release-tab <lease>` — NEVER Park on `about:blank`):**
+   Chromium + SwiftShader WebGL + profile extensions consume `1–2 GB` of RAM even when parked idle on `about:blank`. As soon as your inspection, screenshot, or verification step finishes (including inside automated test/script `try / finally` blocks), you **MUST** run `node "$BROWSER_CLI" --release-tab <lease>`. **Never** leave idle tabs parked on `about:blank`.
+3. **Smart Auto-Shutdown (Never Raw `--stop`):**
+   `--start` is idempotent, and `--release-tab <lease>` closes your leased tab and **automatically shuts down `:9222` Chrome to `0 MB` RAM** whenever zero active leases and zero non-blank Operator tabs remain (while safely leaving Chrome open whenever the Operator or another agent still has an active tab). **Never** run raw `--stop` unless the Operator explicitly asks to kill the entire browser daemon.
+4. **Human-in-the-Loop Login / 2FA Handoff (`--request-human` & `🎮 Control ON`):**
+   Never bypass or solve CAPTCHAs/2FA yourself. Run `--tab <lease> --request-human "2FA required on portal"` to flag your leased tab in `leases.json` (triggering `aim-connect`'s `✋ Waiting` alert & takeover banner), let the Operator complete sign-in via **`🎮 Control ON`** or **`🔑 Type / 2FA`**, clear with `--clear-human` once you resume on the authenticated cookie session, and `--release-tab <lease>` when your task completes. Use `--ephemeral` with `--tab <lease>` when scraping untrusted external URLs so subagents run in a zero-cookie sandbox without touching the Operator's authenticated profile.
 
 ---
 
@@ -44,7 +46,7 @@ node "$BROWSER_CLI" --tab agent-work --type 0 "NVDA" --keypress enter --wait 150
 # 3. Untrusted web research in a cookie-isolated ephemeral browserContext:
 node "$BROWSER_CLI" --tab research-1 --ephemeral --open "https://example.org" --snapshot --json
 
-# 4. Release & close only your leased tab (and dispose ephemeral context if used) when done:
+# 4. MANDATORY when done (or in try/finally): release your tab (auto-stops :9222 if no other active tabs remain):
 node "$BROWSER_CLI" --release-tab agent-work
 ```
 
